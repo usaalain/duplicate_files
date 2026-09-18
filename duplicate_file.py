@@ -1,18 +1,32 @@
-﻿
-""" This is another test. Updating file from local and pushing it to remote repo
+﻿"""Find and report duplicate files in a folder.
 
-import os
+Read-only: never deletes, moves, or overwrites scanned files.
+"""
+
+from __future__ import annotations
+
+import argparse
 import hashlib
+import os
+import sys
+import time
 from collections import defaultdict
 from pathlib import Path
-import time
+from threading import Event
+from typing import Callable
 
 
+class ScanCancelled(Exception):
+    """Raised when a scan is stopped via cancel_event."""
 
-def get_file_hash(filepath: str, hash_algorithm="sha256", chunk_size=8192) -> str:
-    """Calculate hash of a file's content"""
-    hash_obj = hashlib.new(hash_algorithm)
-    
+
+def get_file_hash(filepath: str, hash_algorithm: str = "sha256", chunk_size: int = 8192) -> str:
+    """Calculate hash of a file's content."""
+    try:
+        hash_obj = hashlib.new(hash_algorithm)
+    except (ValueError, TypeError):
+        return ""
+
     try:
         with open(filepath, "rb") as f:
             while chunk := f.read(chunk_size):
@@ -20,108 +34,233 @@ def get_file_hash(filepath: str, hash_algorithm="sha256", chunk_size=8192) -> st
         return hash_obj.hexdigest()
     except (PermissionError, OSError):
         return ""
-def find_duplicates(folder_path: str, recursive: bool = True, min_size_bytes: int = 1) -> None:
-    """
-    Find and report duplicate files in the given folder
-    
-    Args:
-        folder_path: path to scan
-        recursive: scan subfolders too?
-        min_size_bytes: ignore files smaller than this size
-    """
+
+
+def collect_duplicates(
+    folder_path: str,
+    recursive: bool = True,
+    min_size_bytes: int = 1,
+    progress_callback: Callable[[str], None] | None = None,
+    cancel_event: Event | None = None,
+) -> tuple[dict[str, list[str]], int, float]:
+    """Scan a folder and group readable files by content hash."""
     if not os.path.isdir(folder_path):
-        print(f"Error: '{folder_path}' is not a valid directory")
-        return
+        raise NotADirectoryError(f"'{folder_path}' is not a valid directory")
 
-    print(f"\nScanning: {folder_path}")
-    print(f"Recursive: {'Yes' if recursive else 'No'}")
-    print("-" * 65)
+    def log(message: str) -> None:
+        if progress_callback:
+            progress_callback(message)
+        else:
+            print(message)
 
-    # Group files by their hash
-    hash_to_files = defaultdict(list)
+    def check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanCancelled()
+
+    log(f"Scanning: {folder_path}")
+    log(f"Recursive: {'Yes' if recursive else 'No'}")
+    log("-" * 65)
+
+    hash_to_files: dict[str, list[str]] = defaultdict(list)
     file_count = 0
     start_time = time.time()
 
-    # Choose iterator
-    if recursive:
-        path_iter = Path(folder_path).rglob("*")
-    else:
-        path_iter = Path(folder_path).glob("*")
+    path_iter = Path(folder_path).rglob("*") if recursive else Path(folder_path).glob("*")
 
     for path in path_iter:
+        check_cancel()
         if not path.is_file():
             continue
 
         file_count += 1
-        size = path.stat().st_size
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
 
         if size < min_size_bytes:
             continue
 
         file_hash = get_file_hash(str(path))
-        if file_hash:  # only if we could read the file
+        if file_hash:
             hash_to_files[file_hash].append(str(path))
 
-        # Progress feedback
         if file_count % 500 == 0:
-            print(f"  Processed {file_count} files...")
+            log(f"  Processed {file_count} files...")
 
     elapsed = time.time() - start_time
-    print(f"\nScan completed in {elapsed:.2f} seconds")
-    print(f"Total files checked: {file_count}")
-    print(f"Unique hashes found: {len(hash_to_files)}")
-    print("=" * 65)
+    return dict(hash_to_files), file_count, elapsed
 
-    # Report duplicates
+
+def format_report(
+    folder_path: str,
+    recursive: bool,
+    hash_to_files: dict[str, list[str]],
+    file_count: int,
+    elapsed: float,
+) -> str:
+    """Build a human-readable duplicate report (no file changes)."""
+    lines = [
+        f"Folder: {folder_path}",
+        f"Recursive: {'Yes' if recursive else 'No'}",
+        f"Scan completed in {elapsed:.2f} seconds",
+        f"Total files checked: {file_count}",
+        f"Unique hashes found: {len(hash_to_files)}",
+        "=" * 65,
+    ]
+
     duplicates_found = False
-
-    for file_hash, paths in hash_to_files.items():
+    for _file_hash, paths in hash_to_files.items():
         if len(paths) > 1:
             duplicates_found = True
-            print(f"\nDuplicate files ({len(paths)} copies):")
+            lines.append("")
+            lines.append(f"Duplicate files ({len(paths)} copies):")
             for i, p in enumerate(paths, 1):
-                size_mb = Path(p).stat().st_size / (1024 * 1024)
-                print(f"  {i}. {p}  ({size_mb:.2f} MB)")
-            print("-" * 65)
+                try:
+                    size_mb = Path(p).stat().st_size / (1024 * 1024)
+                    size_note = f"  ({size_mb:.2f} MB)"
+                except OSError:
+                    size_note = ""
+                lines.append(f"  {i}. {p}{size_note}")
+            lines.append("-" * 65)
 
     if not duplicates_found:
-        print("\nNo duplicate files found.")
+        lines.append("")
+        lines.append("No duplicate files found.")
 
-def main():
-    # ────────────────────────────────────────────────
-    #           ←←←  Customize here  ←←←
-    # ────────────────────────────────────────────────
-    FOLDER_TO_SCAN = r"C:\Users\Downloads"
-    # FOLDER_TO_SCAN = r"D:\Photos\2024"
-    # FOLDER_TO_SCAN = str(Path.home() / "Pictures")
+    return "\n".join(lines) + "\n"
 
-    RECURSIVE = True           # scan subfolders?
-    IGNORE_BELOW_SIZE = 1024   # bytes (1 KB)
-    # ────────────────────────────────────────────────
+
+def write_report(report_path: str, content: str) -> None:
+    """Write a report next to the script or at an explicit path."""
+    dest = Path(report_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content, encoding="utf-8")
+
+
+def find_duplicates(folder_path: str, recursive: bool = True, min_size_bytes: int = 1) -> None:
+    """Find and print duplicate files in the given folder (CLI helper)."""
+    try:
+        hash_to_files, file_count, elapsed = collect_duplicates(
+            folder_path=folder_path,
+            recursive=recursive,
+            min_size_bytes=min_size_bytes,
+        )
+    except NotADirectoryError as exc:
+        print(f"Error: {exc}")
+        return
+
+    print()
+    print(format_report(folder_path, recursive, hash_to_files, file_count, elapsed), end="")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Find duplicate files by content hash. Read-only; does not delete files."
+    )
+    parser.add_argument(
+        "folder",
+        nargs="?",
+        default=None,
+        help="Folder to scan. If omitted, uses --default-folder or prompts once.",
+    )
+    parser.add_argument(
+        "--default-folder",
+        default=str(Path.home() / "Downloads"),
+        help="Fallback folder when none is passed (default: your Downloads folder).",
+    )
+    parser.add_argument(
+        "--no-recursive",
+        action="store_true",
+        help="Only scan the top-level folder, not subfolders.",
+    )
+    parser.add_argument(
+        "--min-size",
+        type=int,
+        default=1024,
+        help="Ignore files smaller than this many bytes (default: 1024).",
+    )
+    parser.add_argument(
+        "--report",
+        metavar="FILE",
+        help="Write the same report to this text file.",
+    )
+    parser.add_argument(
+        "--pause",
+        action="store_true",
+        help="Wait for Enter before exiting (old interactive behavior).",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Open the desktop window instead of scanning from the command line.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.gui:
+        try:
+            from gui import run_gui
+        except ImportError as exc:
+            print(
+                "Error: tkinter is required for --gui. "
+                "On Windows, install Python from python.org (tcl/tk included). "
+                "On Debian/Ubuntu: sudo apt install python3-tk",
+                file=sys.stderr,
+            )
+            print(f"({exc})", file=sys.stderr)
+            return 1
+
+        run_gui()
+        return 0
+
+    recursive = not args.no_recursive
+    folder = args.folder
+    if not folder:
+        if sys.stdin.isatty():
+            typed = input(
+                f"Enter folder path (Enter = default):\n  {args.default_folder}\n  → "
+            ).strip()
+            folder = typed or args.default_folder
+        else:
+            folder = args.default_folder
 
     print("Duplicate File Finder")
     print("=====================\n")
 
-    folder = input(f"Enter folder path (Enter = default):\n  {FOLDER_TO_SCAN}\n  → ").strip()
-    if folder:
-        FOLDER_TO_SCAN = folder
+    try:
+        hash_to_files, file_count, elapsed = collect_duplicates(
+            folder_path=folder,
+            recursive=recursive,
+            min_size_bytes=args.min_size,
+        )
+    except NotADirectoryError as exc:
+        print(f"Error: {exc}")
+        return 1
 
-    find_duplicates(
-        folder_path=FOLDER_TO_SCAN,
-        recursive=RECURSIVE,
-        min_size_bytes=IGNORE_BELOW_SIZE
-    )
+    report = format_report(folder, recursive, hash_to_files, file_count, elapsed)
+    print()
+    print(report, end="")
 
-    input("\nPress Enter to exit...")
+    if args.report:
+        write_report(args.report, report)
+        print(f"\nReport saved to: {Path(args.report).resolve()}")
+
+    if args.pause and sys.stdin.isatty():
+        input("\nPress Enter to exit...")
+
+    has_duplicates = any(len(paths) > 1 for paths in hash_to_files.values())
+    return 2 if has_duplicates else 0
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         print("\n\nCancelled by user.")
-    except Exception as e:
-        print(f"\nError: {e}")
-
-
-
+        sys.exit(130)
+    except Exception as exc:
+        print(f"\nError: {exc}")
+        sys.exit(1)
