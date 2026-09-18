@@ -11,7 +11,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from duplicate_file import ScanCancelled, collect_duplicates, format_report, write_report
+from duplicate_file import ScanCancelled, collect_duplicates, format_report, format_size, write_report
 
 
 def open_path(path: str) -> None:
@@ -50,6 +50,8 @@ class DuplicateFinderApp(tk.Tk):
         self._elapsed = 0.0
         self._last_folder = ""
         self._last_recursive = True
+        self._last_min_size = 1024
+        self._last_skipped_small = 0
 
         self._build()
         self.after(100, self._poll_queue)
@@ -152,6 +154,7 @@ class DuplicateFinderApp(tk.Tk):
         self.status_var.set("Scanning…")
 
         def worker() -> None:
+            stats: dict = {}
             try:
                 hash_to_files, file_count, elapsed = collect_duplicates(
                     folder_path=folder,
@@ -159,13 +162,19 @@ class DuplicateFinderApp(tk.Tk):
                     min_size_bytes=min_size,
                     progress_callback=lambda msg: self._msg_queue.put(("progress", msg)),
                     cancel_event=self._cancel,
+                    stats=stats,
                 )
             except ScanCancelled:
                 self._msg_queue.put(("cancelled", None))
             except Exception as exc:
                 self._msg_queue.put(("error", str(exc)))
             else:
-                self._msg_queue.put(("done", (hash_to_files, file_count, elapsed, folder, recursive)))
+                self._msg_queue.put(
+                    (
+                        "done",
+                        (hash_to_files, file_count, elapsed, folder, recursive, min_size, stats),
+                    )
+                )
 
         self._scan_thread = threading.Thread(target=worker, daemon=True)
         self._scan_thread.start()
@@ -191,23 +200,29 @@ class DuplicateFinderApp(tk.Tk):
                 self.status_var.set(f"Error: {payload}")
                 messagebox.showerror("Scan failed", str(payload))
             elif kind == "done":
-                hash_to_files, file_count, elapsed, folder, recursive = payload
+                hash_to_files, file_count, elapsed, folder, recursive, min_size, stats = payload
                 self._hash_to_files = hash_to_files
                 self._file_count = file_count
                 self._elapsed = elapsed
                 self._last_folder = folder
                 self._last_recursive = recursive
+                self._last_min_size = min_size
+                skipped_small = int(stats.get("skipped_small", 0))
+                self._last_skipped_small = skipped_small
                 groups = [paths for paths in hash_to_files.values() if len(paths) > 1]
                 self._fill_tree(groups)
                 self._scan_finished()
+                skipped_note = f", {skipped_small} below min size" if skipped_small else ""
                 if groups:
+                    group_word = "group" if len(groups) == 1 else "groups"
                     self.status_var.set(
-                        f"Done in {elapsed:.2f}s — {len(groups)} duplicate groups "
-                        f"({file_count} files checked)."
+                        f"Done in {elapsed:.2f}s — {len(groups)} duplicate {group_word} "
+                        f"({file_count} files checked{skipped_note})."
                     )
                 else:
                     self.status_var.set(
-                        f"No duplicates. {file_count} files checked in {elapsed:.2f}s."
+                        f"No duplicates. {file_count} files checked in {elapsed:.2f}s"
+                        f"{skipped_note}."
                     )
         self.after(100, self._poll_queue)
 
@@ -230,8 +245,7 @@ class DuplicateFinderApp(tk.Tk):
             )
             for path in paths:
                 try:
-                    size_mb = Path(path).stat().st_size / (1024 * 1024)
-                    size_note = f"{size_mb:.2f} MB"
+                    size_note = format_size(Path(path).stat().st_size)
                 except OSError:
                     size_note = ""
                 self.tree.insert(parent, tk.END, text="", values=(path, size_note))
@@ -265,6 +279,8 @@ class DuplicateFinderApp(tk.Tk):
             self._hash_to_files,
             self._file_count,
             self._elapsed,
+            min_size_bytes=self._last_min_size,
+            skipped_small=self._last_skipped_small,
         )
         write_report(dest, report)
         self.status_var.set(f"Report saved to {dest}")
