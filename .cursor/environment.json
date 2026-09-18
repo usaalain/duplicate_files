@@ -1,0 +1,4 @@
+{
+  "name": "Duplicate File Finder",
+  "install": "sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-tk xvfb"
+}
