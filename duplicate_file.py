@@ -201,7 +201,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.gui:
-        from gui import run_gui
+        try:
+            from gui import run_gui
+        except ImportError as exc:
+            print(
+                "Error: tkinter is required for --gui. "
+                "On Windows, install Python from python.org (tcl/tk included). "
+                "On Debian/Ubuntu: sudo apt install python3-tk",
+                file=sys.stderr,
+            )
+            print(f"({exc})", file=sys.stderr)
+            return 1
 
         run_gui()
         return 0
