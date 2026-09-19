@@ -20,6 +20,17 @@ class ScanCancelled(Exception):
     """Raised when a scan is stopped via cancel_event."""
 
 
+def format_size(num_bytes: int) -> str:
+    """Format a byte count for display (B, KB, or MB)."""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        kb = num_bytes / 1024
+        return f"{kb:.1f} KB" if kb < 10 else f"{kb:.0f} KB"
+    mb = num_bytes / (1024 * 1024)
+    return f"{mb:.2f} MB" if mb < 10 else f"{mb:.1f} MB"
+
+
 def get_file_hash(filepath: str, hash_algorithm: str = "sha256", chunk_size: int = 8192) -> str:
     """Calculate hash of a file's content."""
     try:
@@ -42,8 +53,12 @@ def collect_duplicates(
     min_size_bytes: int = 1,
     progress_callback: Callable[[str], None] | None = None,
     cancel_event: Event | None = None,
+    stats: dict | None = None,
 ) -> tuple[dict[str, list[str]], int, float]:
-    """Scan a folder and group readable files by content hash."""
+    """Scan a folder and group readable files by content hash.
+
+    If stats is provided, it is filled with skipped_small and min_size_bytes.
+    """
     if not os.path.isdir(folder_path):
         raise NotADirectoryError(f"'{folder_path}' is not a valid directory")
 
@@ -63,6 +78,7 @@ def collect_duplicates(
 
     hash_to_files: dict[str, list[str]] = defaultdict(list)
     file_count = 0
+    skipped_small = 0
     start_time = time.time()
 
     path_iter = Path(folder_path).rglob("*") if recursive else Path(folder_path).glob("*")
@@ -79,6 +95,7 @@ def collect_duplicates(
             continue
 
         if size < min_size_bytes:
+            skipped_small += 1
             continue
 
         file_hash = get_file_hash(str(path))
@@ -89,6 +106,9 @@ def collect_duplicates(
             log(f"  Processed {file_count} files...")
 
     elapsed = time.time() - start_time
+    if stats is not None:
+        stats["skipped_small"] = skipped_small
+        stats["min_size_bytes"] = min_size_bytes
     return dict(hash_to_files), file_count, elapsed
 
 
@@ -98,6 +118,8 @@ def format_report(
     hash_to_files: dict[str, list[str]],
     file_count: int,
     elapsed: float,
+    min_size_bytes: int | None = None,
+    skipped_small: int = 0,
 ) -> str:
     """Build a human-readable duplicate report (no file changes)."""
     lines = [
@@ -106,8 +128,12 @@ def format_report(
         f"Scan completed in {elapsed:.2f} seconds",
         f"Total files checked: {file_count}",
         f"Unique hashes found: {len(hash_to_files)}",
-        "=" * 65,
     ]
+    if min_size_bytes is not None:
+        lines.append(f"Min size: {min_size_bytes} bytes")
+    if skipped_small:
+        lines.append(f"Skipped below min size: {skipped_small}")
+    lines.append("=" * 65)
 
     duplicates_found = False
     for _file_hash, paths in hash_to_files.items():
@@ -117,8 +143,7 @@ def format_report(
             lines.append(f"Duplicate files ({len(paths)} copies):")
             for i, p in enumerate(paths, 1):
                 try:
-                    size_mb = Path(p).stat().st_size / (1024 * 1024)
-                    size_note = f"  ({size_mb:.2f} MB)"
+                    size_note = f"  ({format_size(Path(p).stat().st_size)})"
                 except OSError:
                     size_note = ""
                 lines.append(f"  {i}. {p}{size_note}")
@@ -140,18 +165,31 @@ def write_report(report_path: str, content: str) -> None:
 
 def find_duplicates(folder_path: str, recursive: bool = True, min_size_bytes: int = 1) -> None:
     """Find and print duplicate files in the given folder (CLI helper)."""
+    stats: dict = {}
     try:
         hash_to_files, file_count, elapsed = collect_duplicates(
             folder_path=folder_path,
             recursive=recursive,
             min_size_bytes=min_size_bytes,
+            stats=stats,
         )
     except NotADirectoryError as exc:
         print(f"Error: {exc}")
         return
 
     print()
-    print(format_report(folder_path, recursive, hash_to_files, file_count, elapsed), end="")
+    print(
+        format_report(
+            folder_path,
+            recursive,
+            hash_to_files,
+            file_count,
+            elapsed,
+            min_size_bytes=min_size_bytes,
+            skipped_small=int(stats.get("skipped_small", 0)),
+        ),
+        end="",
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -230,17 +268,27 @@ def main(argv: list[str] | None = None) -> int:
     print("Duplicate File Finder")
     print("=====================\n")
 
+    stats: dict = {}
     try:
         hash_to_files, file_count, elapsed = collect_duplicates(
             folder_path=folder,
             recursive=recursive,
             min_size_bytes=args.min_size,
+            stats=stats,
         )
     except NotADirectoryError as exc:
         print(f"Error: {exc}")
         return 1
 
-    report = format_report(folder, recursive, hash_to_files, file_count, elapsed)
+    report = format_report(
+        folder,
+        recursive,
+        hash_to_files,
+        file_count,
+        elapsed,
+        min_size_bytes=args.min_size,
+        skipped_small=int(stats.get("skipped_small", 0)),
+    )
     print()
     print(report, end="")
 
